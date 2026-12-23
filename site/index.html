@@ -3,6 +3,7 @@
 <title>공모주 가계부</title>
 <meta name="description" content="공모주 청약 일정 달력과 수익 가계부. 로그인 없이 무료로 써요.">
 <meta property="og:title" content="공모주 가계부"><meta property="og:description" content="청약 일정 달력과 수익 기록을 한곳에서">
+<meta name="build" content="2026-12-23-6">
 <meta name="theme-color" content="#ffd24a" media="(prefers-color-scheme:light)"><meta name="theme-color" content="#4a3a10" media="(prefers-color-scheme:dark)"><meta name="apple-mobile-web-app-title" content="공모주 가계부"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png?v=2"><link rel="apple-touch-icon" href="icon-180.png?v=2">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jua&family=Noto+Sans+KR:wght@400;500;700&display=swap">
 <style>
@@ -188,13 +189,21 @@ const table=sep=>{const q=v=>{v=String(v??'');if(/^[=+@]/.test(v))v="'"+v;return
 const dlSave=async(filename,data)=>{const a=document.createElement('a'),u=URL.createObjectURL(new Blob([data],{type:filename.endsWith('csv')?'text/csv':'application/json'}));a.href=u;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),9e3)};
 $('csv').onclick=()=>dlSave('공모주 가계부 '+now()+'.csv','\ufeff'+table(','));$('bak').onclick=()=>dlSave('공모주 가계부 백업 '+now()+'.json',JSON.stringify({app:'ipo-ledger',recs:recs()}));
 $('cpy').onclick=async()=>{try{await navigator.clipboard.writeText(table('\t'));toast('복사했어요. 엑셀에 붙여 넣으세요.')}catch{toast('복사하지 못했어요')}};
-$('res').onclick=()=>$('resf').click();$('resf').onchange=async e=>{try{const j=JSON.parse(await e.target.files[0].text());if(j.app!='ipo-ledger'||!Array.isArray(j.recs))throw 0;let n=0,sk=0;demo=null;const had=recs();for(const r of j.recs)if(r&&typeof r.id=='string'&&/^r[a-z0-9]+$/.test(r.id)&&r.name){if(r.sells?.length&&r.sells.every(x=>x.pl!=null)&&had.some(h=>h.name===r.name&&(h.owner||'본인')===(r.owner||'본인'))){sk++;continue}await save({...r,sells:Array.isArray(r.sells)?r.sells:[]});n++}toast(n+'건을 불러왔어요'+(sk?`. 이미 있는 ${sk}건은 건너뛰었어요`:''))}catch{toast('이 앱의 백업 파일이 아니에요')}e.target.value=''};
+$('res').onclick=()=>$('resf').click();$('resf').onchange=async e=>{try{const j=JSON.parse(await e.target.files[0].text());if(j.app!='ipo-ledger'||!Array.isArray(j.recs))throw 0;let n=0,up=0,sk=0;demo=null;const T=Date.now();for(const x of j.recs){if(!x||typeof x.id!='string'||!/^r[a-z0-9]+$/.test(x.id)||!x.name)continue;const r={...x,sells:Array.isArray(x.sells)?x.sells:[]};
+ const only=r.sells.length&&r.sells.every(s=>s.pl!=null),h=only&&(local[r.id]||recs().find(h=>h.name===r.name&&(h.owner||'본인')===(r.owner||'본인')));
+ if(!h){local[r.id]={...r,at:T};n++;continue}
+ const o={...h};if(/이름 확인/.test(o.name)){o.name=r.name;o.memo=r.memo}if(!o.broker&&r.broker){o.broker=r.broker;if(!o.memo||o.memo=='기존 앱에서 옮김')o.memo=r.memo}if(!(o.sells||[]).some(s=>s.pl!=null||s.price!=null)&&o.id===r.id)o.sells=r.sells;
+ if(JSON.stringify(o)!=JSON.stringify(h)){local[h.id]={...o,at:T};up++}else sk++}
+ const ok=keep();draw();toast(!ok?'저장하지 못했어요. 저장 공간을 확인해 주세요.':[n&&`새 기록 ${n}건`,up&&`빈칸 채움 ${up}건`,sk&&`이미 있음 ${sk}건`].filter(Boolean).join(', ')||'불러올 기록이 없어요')}catch{toast('이 앱의 백업 파일이 아니에요')}e.target.value=''};
 $('sset').onclick=async()=>{const t=N($('stax').value),f=N($('sfee').value);if(t==null||f==null||t<0||f<0||t+f>10)return toast('요율을 확인해 주세요');set={tax:t,fee:f};toast(keep()?'요율을 저장했어요':'저장하지 못했어요')};
 
 function note(){$('note').hidden=!demo;$('noteT').textContent='지금 보이는 기록은 예시예요. 저장되지 않아요.';$('noteB').textContent='예시 닫기';$('noteB').onclick=()=>{demo=null;draw()}}
 function draw(){drawCal();drawLed();drawStats();note()}
 draw();route();
 addEventListener('storage',e=>{if(e.key===LK)try{const j=JSON.parse(e.newValue||'{}');local=j.recs||{};if(j.set)set=j.set;draw()}catch{}});
+// 앱을 열거나 다시 볼 때 새 버전이 있으면 바꿉니다. 입력 중에는 바꾸지 않습니다.
+let chk=0;const fresh=async()=>{if(Date.now()-chk<6e4)return;chk=Date.now();try{const me=document.querySelector('meta[name=build]').content,u=location.pathname,t=await(await fetch(u,{cache:'reload'})).text(),v=t.match(/name="build" content="([^"]+)"/)?.[1];if(v&&v!=me&&sessionStorage.getItem('upd')!=v&&!$('fd').open){sessionStorage.setItem('upd',v);location.reload()}}catch{}};
+fresh();document.addEventListener('visibilitychange',()=>{if(!document.hidden)fresh()});
 fetch('schedule.json',{cache:'no-cache'}).then(r=>{if(!r.ok)throw 0;return r.json()}).then(j=>{ipos=j.items.filter(i=>i.name&&!i.hidden);meta=j;schedState='ok'}).catch(()=>schedState='no').then(()=>{drawCal();drawLed()});
 }</script>
 </body></html>
