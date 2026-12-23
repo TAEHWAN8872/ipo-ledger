@@ -1,5 +1,5 @@
 """DART 증권신고서(지분증권)에서 공모주 청약 일정을 받아 site/schedule.json을 고칩니다."""
-import datetime as dt, json, os, re, sys, time, urllib.parse, urllib.request
+import collections, datetime as dt, io, json, os, re, time, urllib.parse, urllib.request, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PATH, MANUAL = os.path.join(ROOT, 'site/schedule.json'), os.path.join(ROOT, 'manual.json')
@@ -34,6 +34,37 @@ def pages(**q):
         if p >= int(j.get('total_page') or 1):
             return out
         p += 1
+
+
+def report_text(rcept):
+    """공시 원문을 태그와 공백 없는 글로 받습니다. 못 받으면 빈 글을 돌려줍니다."""
+    url = API + 'document.xml?' + urllib.parse.urlencode({'crtfc_key': KEY, 'rcept_no': rcept})
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            z = zipfile.ZipFile(io.BytesIO(r.read()))
+        out = ''
+        for n in z.namelist():
+            b = z.read(n)
+            try:
+                t = b.decode('utf-8')
+            except UnicodeDecodeError:
+                t = b.decode('cp949', 'replace')
+            out += re.sub(r'<[^>]*>|&[a-z#0-9]+;|\s', '', t)
+        return out
+    except Exception as e:  # 주소에 인증키가 있어 오류 전문은 남기지 않습니다
+        print(f'원문을 받지 못함: {rcept} ({type(e).__name__})')
+        return ''
+
+
+def final_price(text, shares):
+    """'확정공모가액 8,000원'을 찾고, 가격 x 주식수 = 총액이 원문에 있을 때만 믿습니다."""
+    votes = collections.Counter()
+    for gap, v in re.findall(r'확정공모가(?:액|격)?([^\d]{0,40})(\d{1,3}(?:,\d{3})+)원', text):
+        p = num(v)
+        if not re.search('희망|밴드|예정', gap) and shares and f'{p * shares:,}' in text:
+            votes[p] += 1
+    top = votes.most_common(2)
+    return top[0][0] if top and (len(top) == 1 or top[0][1] > top[1][1]) else None
 
 
 def num(v):
@@ -80,10 +111,13 @@ def parse(j):
     if not sub or not und or not any('공모' in (r.get('slmthn') or '') for r in sec):
         return None
     o = {'rcept': top, 'sub1': sub[0], 'sub2': sub[-1], 'refund': pay[-1] if pay else None,
-         'brokers': list(dict.fromkeys(broker(r.get('actnmn')) for r in und if r.get('actnmn'))),
+         'brokers': list(dict.fromkeys(broker(r.get('actnmn')) for r in und if broker(r.get('actnmn')) not in ('', '-'))),
          'shares': sum(num(r.get('udtcnt')) or 0 for r in und) or sum(num(r.get('stkcnt')) or 0 for r in sec) or None,
          '_price': next((num(r.get('slprc')) for r in sec if num(r.get('slprc'))), None)}
     return o if o['sub1'] <= o['sub2'] and o['brokers'] else None
+
+
+ASK = '공모가가 확정됐어요. 확정가는 DART 공시에서 확인하세요.'
 
 
 def merge(old, new, final):
@@ -92,16 +126,28 @@ def merge(old, new, final):
     if moved:
         a, b = (dt.date.fromisoformat(old[k]) for k in ('sub1', 'sub2'))
         it['note'] = f'{a.month}.{a.day}~{b.month}.{b.day} 청약에서 바뀌었어요.'
-        for k in ('listing', 'listingEst', 'forecast', 'comp'):
+        for k in ('listing', 'listingEst', 'forecast', 'comp', 'price', 'priceFrom'):
             it.pop(k, None)
     it.update({k: v for k, v in new.items() if v})
-    if p and (final or '스팩' in norm(it['name'])):
+    if p and '스팩' in norm(it['name']):
         it['price'] = p
-    elif p:
+        return it
+    if p and it.get('low') != p:  # 요약값은 확정 뒤에도 희망 공모가 하단입니다
+        it['low'] = p
+        it.pop('high', None)
+    if it.get('note') == ASK:
+        it.pop('note')
+    if not final:
         it.pop('price', None)
-        if it.get('low') != p:  # DART 요약값은 희망 공모가 하단만 줍니다
-            it['low'] = p
-            it.pop('high', None)
+        it.pop('priceFrom', None)
+    elif it.get('priceFrom') != final:
+        it.pop('price', None)
+        price = final_price(report_text(final), it.get('shares'))
+        if price:
+            it.update(price=price, priceFrom=final)
+        else:
+            it.setdefault('note', ASK)
+    print(f"{it['name']}: " + (f"확정 {it['price']:,}원" if it.get('price') else '확정가 못 찾음' if final else '확정 전'))
     return it
 
 
@@ -128,7 +174,7 @@ def main():
             continue
         id_ = by_corp.get(code) or by_name.get(norm(name)) or 'd' + code
         reps = sorted(pages(corp_code=code, bgn_de=ymd(330), end_de=ymd(0), pblntf_ty='C'), key=lambda r: r['rcept_no'])
-        final = any('발행조건확정' in r['report_nm'] for r in reps)
+        final = next((r['rcept_no'] for r in reversed(reps) if '발행조건확정' in r['report_nm'] and '증권신고서' in r['report_nm']), None)
         it = merge(items.get(id_, {'id': id_, 'name': re.sub(r'\s*(주식회사|\(주\)|㈜)\s*', '', name).replace('기업인수목적', '스팩')}), new, final)
         it['corp'] = code
         if reps and '철회' in reps[-1]['report_nm']:
