@@ -1,0 +1,32 @@
+name: 일정 업데이트와 배포
+on:
+  push: {branches: [main]}
+  schedule: [{cron: '40 10 * * 1-5'}]   # 평일 19:40 (한국 시간)
+  workflow_dispatch:
+permissions: {contents: write, pages: write, id-token: write}
+concurrency: {group: pages, cancel-in-progress: false}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: {name: github-pages, url: '${{ steps.d.outputs.page_url }}'}
+    steps:
+      - uses: actions/checkout@v4
+      - name: DART 일정 받기
+        id: dart
+        continue-on-error: true
+        env: {DART_API_KEY: '${{ secrets.DART_API_KEY }}'}
+        run: python3 scripts/update.py
+      - name: 바뀐 일정 저장
+        run: |
+          git config user.name github-actions
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add site/schedule.json
+          git diff --cached --quiet || { git commit -m "일정 업데이트"; git push; }
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: {path: site}
+      - id: d
+        uses: actions/deploy-pages@v4
+      - name: 일정 업데이트 실패 알림
+        if: steps.dart.outcome == 'failure'
+        run: echo "사이트는 열리지만 일정은 이전 상태예요. DART 단계의 기록을 확인하세요." && exit 1
