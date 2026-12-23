@@ -142,7 +142,12 @@ def merge(old, new, final):
         it.pop('priceFrom', None)
     elif it.get('priceFrom') != final:
         it.pop('price', None)
-        price = final_price(report_text(final), it.get('shares'))
+        text = report_text(final)
+        price = final_price(text, it.get('shares'))
+        if not price:  # 원인을 볼 수 있게 가격 주변 문장을 남깁니다
+            print(f"[원문] {it['name']} {final} 글자수 {len(text)} 주식수 {it.get('shares')}")
+            for m in list(re.finditer(r'확정공모가|확정가|모집\(매출\)가액|모집\(매출\)총액|발행가액', text))[:14]:
+                print('   ', text[max(0, m.start() - 40):m.end() + 130])
         if price:
             it.update(price=price, priceFrom=final)
         else:
