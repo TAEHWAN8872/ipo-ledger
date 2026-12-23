@@ -1,0 +1,154 @@
+"""DART 증권신고서(지분증권)에서 공모주 청약 일정을 받아 site/schedule.json을 고칩니다."""
+import datetime as dt, json, os, re, sys, time, urllib.parse, urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PATH, MANUAL = os.path.join(ROOT, 'site/schedule.json'), os.path.join(ROOT, 'manual.json')
+API = 'https://opendart.fss.or.kr/api/'
+KEY = os.environ.get('DART_API_KEY', '').strip()
+
+
+def call(name, **q):
+    url = API + name + '.json?' + urllib.parse.urlencode({'crtfc_key': KEY, **q})
+    for n in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                j = json.load(r)
+            break
+        except Exception as e:  # 주소에 인증키가 있으니 오류 전문은 남기지 않습니다
+            if n == 3:
+                raise SystemExit(f'DART 연결 실패: {name} ({type(e).__name__})') from None
+            time.sleep(5 * (n + 1))
+    time.sleep(0.2)
+    if j.get('status') == '013':
+        return {}
+    if j.get('status') != '000':
+        raise SystemExit(f"DART 오류 {j.get('status')}: {j.get('message')}")
+    return j
+
+
+def pages(**q):
+    out, p = [], 1
+    while True:
+        j = call('list', page_no=p, page_count=100, **q)
+        out += j.get('list', [])
+        if p >= int(j.get('total_page') or 1):
+            return out
+        p += 1
+
+
+def num(v):
+    s = re.sub(r'[^\d]', '', str(v or '').split('.')[0])
+    return int(s) if s else None
+
+
+def dates(v):
+    """'2027년 01월 13일 ~ 2027년 01월 14일', '2027.01.13 ~ 01.14' 등을 읽습니다."""
+    out, y = [], None
+    for a, m, d in re.findall(r'(?:(\d{4})\s*[년.\-/]\s*)?(\d{1,2})\s*[월.\-/]\s*(\d{1,2})', str(v or '')):
+        y = int(a) if a else y
+        try:
+            out.append(dt.date(y, int(m), int(d)).isoformat())
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+ALIAS = {'엔에이치': 'NH', '케이비': 'KB', '아이비케이': 'IBK', '비엔케이': 'BNK', '디비': 'DB', '에스케이': 'SK',
+         '아이엠': 'iM', '엘에스': 'LS', '유진증권': '유진투자증권'}
+
+
+def broker(s):
+    s = re.sub(r'주식회사|\(주\)|㈜|\s', '', s or '')
+    for a, b in ALIAS.items():
+        if s.startswith(a):
+            s = b + s[len(a):]
+    return s
+
+
+def norm(s):
+    return re.sub(r'주식회사|\(주\)|㈜|\s', '', s or '').replace('기업인수목적', '스팩').lower()
+
+
+def parse(j):
+    g = {x.get('title', '').replace(' ', ''): x.get('list', []) for x in j.get('group', [])}
+    top = max((r['rcept_no'] for r in g.get('일반사항', [])), default=None)
+    if not top:
+        return None
+    pick = lambda t: [r for r in g.get(t, []) if r.get('rcept_no') == top]
+    gen, sec, und = pick('일반사항')[0], pick('증권의종류'), pick('인수인정보')
+    sub, pay = dates(gen.get('sbd')), dates(gen.get('pymd'))
+    if not sub or not und or not any('공모' in (r.get('slmthn') or '') for r in sec):
+        return None
+    o = {'rcept': top, 'sub1': sub[0], 'sub2': sub[-1], 'refund': pay[-1] if pay else None,
+         'brokers': list(dict.fromkeys(broker(r.get('actnmn')) for r in und if r.get('actnmn'))),
+         'shares': sum(num(r.get('udtcnt')) or 0 for r in und) or sum(num(r.get('stkcnt')) or 0 for r in sec) or None,
+         '_price': next((num(r.get('slprc')) for r in sec if num(r.get('slprc'))), None)}
+    return o if o['sub1'] <= o['sub2'] and o['brokers'] else None
+
+
+def merge(old, new, final):
+    it, p = dict(old), new.pop('_price')
+    moved = old.get('sub1') and old['sub1'] != new['sub1']
+    if moved:
+        a, b = (dt.date.fromisoformat(old[k]) for k in ('sub1', 'sub2'))
+        it['note'] = f'{a.month}.{a.day}~{b.month}.{b.day} 청약에서 바뀌었어요.'
+        for k in ('listing', 'listingEst', 'forecast', 'comp'):
+            it.pop(k, None)
+    it.update({k: v for k, v in new.items() if v})
+    if p and (final or '스팩' in norm(it['name'])):
+        it['price'] = p
+    elif p:
+        it.pop('price', None)
+        if it.get('low') != p:  # DART 요약값은 희망 공모가 하단만 줍니다
+            it['low'] = p
+            it.pop('high', None)
+    return it
+
+
+def main():
+    if not KEY:
+        print('DART_API_KEY가 없어 일정 업데이트를 건너뜁니다.')
+        return
+    today = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=9)).date()
+    ymd = lambda n: (today - dt.timedelta(days=n)).strftime('%Y%m%d')
+    with open(PATH, encoding='utf-8') as f:
+        data = json.load(f)
+    items = {i['id']: i for i in data['items']}
+    by_corp = {i['corp']: i['id'] for i in items.values() if i.get('corp')}
+    by_name = {norm(i['name']): i['id'] for i in items.values()}
+    corps = {}
+    for r in pages(bgn_de=ymd(85), end_de=ymd(0), pblntf_ty='C', pblntf_detail_ty='C001'):
+        # 상장 전 회사는 '기타(E)'로 분류됩니다. 상장사의 유상증자는 뺍니다.
+        if r['corp_cls'] == 'E' or r['corp_code'] in by_corp or norm(r['corp_name']) in by_name:
+            corps[r['corp_code']] = r['corp_name']
+    n = 0
+    for code, name in corps.items():
+        new = parse(call('estkRs', corp_code=code, bgn_de=ymd(330), end_de=ymd(0)))
+        if not new or new['sub2'] < (today - dt.timedelta(days=120)).isoformat():
+            continue
+        id_ = by_corp.get(code) or by_name.get(norm(name)) or 'd' + code
+        reps = sorted(pages(corp_code=code, bgn_de=ymd(330), end_de=ymd(0), pblntf_ty='C'), key=lambda r: r['rcept_no'])
+        final = any('발행조건확정' in r['report_nm'] for r in reps)
+        it = merge(items.get(id_, {'id': id_, 'name': re.sub(r'\s*(주식회사|\(주\)|㈜)\s*', '', name).replace('기업인수목적', '스팩')}), new, final)
+        it['corp'] = code
+        if reps and '철회' in reps[-1]['report_nm']:
+            it['hidden'] = True
+        else:
+            it.pop('hidden', None)
+        items[id_] = it
+        n += 1
+    if corps and not n:
+        raise SystemExit('받은 신고서를 하나도 읽지 못했어요. 응답 형식을 확인하세요. 기존 일정은 그대로 둡니다.')
+    with open(MANUAL, encoding='utf-8') as f:
+        for name, v in json.load(f).items():
+            for it in items.values():
+                if it['name'] == name:
+                    it.update(v)
+    data = {'checked': today.isoformat(), 'items': sorted(items.values(), key=lambda i: i['sub1'], reverse=True)}
+    with open(PATH, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    print(f'{n}개 종목 확인')
+
+
+if __name__ == '__main__':
+    main()
