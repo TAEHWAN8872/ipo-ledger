@@ -57,14 +57,23 @@ def report_text(rcept):
 
 
 def final_price(text, shares):
-    """'확정공모가액 8,000원'을 찾고, 가격 x 주식수 = 총액이 원문에 있을 때만 믿습니다."""
+    """확정 (가격, 주식수)를 찾습니다. 가격 x 주식수 = 총액이 맞을 때만 믿고, 아니면 None입니다."""
+    # 1) 정정표의 '모집(매출)가액(확정):8,000원-모집(매출)총액(확정):14,080,000,000원-공모주식수:1,760,000주'
+    #    확정하면서 주식수가 줄기도 해서 이 묶음의 주식수를 씁니다. '9,700원~12,200원' 같은 범위는 걸리지 않습니다.
+    n = r'(\d{1,3}(?:,\d{3})+)'
+    found = {(num(p), num(c)) for p, t, c in re.findall(
+        r'모집\(매출\)가액(?:\(확정\))?:' + n + r'원[-·]?모집\(매출\)총액(?:\(확정\))?:' + n + r'원[-·]?공모주식수:' + n + '주', text)
+        if num(p) * num(c) == num(t)}
+    if found:
+        return found.pop() if len(found) == 1 else None
+    # 2) 본문의 '확정공모가액 8,000원'
     votes = collections.Counter()
-    for gap, v in re.findall(r'확정공모가(?:액|격)?([^\d]{0,40})(\d{1,3}(?:,\d{3})+)원', text):
+    for gap, v in re.findall(r'확정공모가(?:액|격)?([^\d]{0,40})' + n + '원', text):
         p = num(v)
         if not re.search('희망|밴드|예정', gap) and shares and f'{p * shares:,}' in text:
             votes[p] += 1
     top = votes.most_common(2)
-    return top[0][0] if top and (len(top) == 1 or top[0][1] > top[1][1]) else None
+    return (top[0][0], shares) if top and (len(top) == 1 or top[0][1] > top[1][1]) else None
 
 
 def num(v):
@@ -126,7 +135,7 @@ def merge(old, new, final):
     if moved:
         a, b = (dt.date.fromisoformat(old[k]) for k in ('sub1', 'sub2'))
         it['note'] = f'{a.month}.{a.day}~{b.month}.{b.day} 청약에서 바뀌었어요.'
-        for k in ('listing', 'listingEst', 'forecast', 'comp', 'price', 'priceFrom'):
+        for k in ('listing', 'listingEst', 'forecast', 'comp', 'price', 'priceFrom', 'finalShares'):
             it.pop(k, None)
     it.update({k: v for k, v in new.items() if v})
     if p and '스팩' in norm(it['name']):
@@ -140,19 +149,22 @@ def merge(old, new, final):
     if not final:
         it.pop('price', None)
         it.pop('priceFrom', None)
+        it.pop('finalShares', None)
     elif it.get('priceFrom') != final:
         it.pop('price', None)
         text = report_text(final)
-        price = final_price(text, it.get('shares'))
-        if not price:  # 원인을 볼 수 있게 가격 주변 문장을 남깁니다
+        hit = final_price(text, it.get('shares'))
+        if not hit:  # 원인을 볼 수 있게 가격 주변 문장을 남깁니다
             print(f"[원문] {it['name']} {final} 글자수 {len(text)} 주식수 {it.get('shares')}")
             for m in list(re.finditer(r'확정공모가|확정가|모집\(매출\)가액|모집\(매출\)총액|발행가액', text))[:14]:
                 print('   ', text[max(0, m.start() - 40):m.end() + 130])
-        if price:
-            it.update(price=price, priceFrom=final)
+        if hit:
+            it.update(price=hit[0], finalShares=hit[1], priceFrom=final)
         else:
             it.setdefault('note', ASK)
-    print(f"{it['name']}: " + (f"확정 {it['price']:,}원" if it.get('price') else '확정가 못 찾음' if final else '확정 전'))
+    if it.get('priceFrom') and it.get('finalShares'):
+        it['shares'] = it['finalShares']  # 요약값은 줄기 전 주식수입니다
+    print(f"{it['name']}: " + (f"확정 {it['price']:,}원 {it.get('shares') or 0:,}주" if it.get('price') else '확정가 못 찾음' if final else '확정 전'))
     return it
 
 
